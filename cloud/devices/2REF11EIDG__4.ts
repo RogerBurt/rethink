@@ -31,6 +31,12 @@ import {
 // count, then 6-byte records <id> <recent: u16> <?> <total: u16>. Record 0x21 is water dispensed
 // in millilitres (a measured gallon read 3788 ml). The other records (ice, and what are probably
 // door counts and times) are not decoded here.
+//
+// 100A is an envelope sent every 5 minutes and on any change. Its first record (type 02, or 03 with
+// one extra leading byte) holds the measured temperatures, s16 tenths of a degree Celsius:
+//   [138] freezer compartment     [140] fridge compartment     [142], [148] unused slots, 0xDEAD
+// Each was confirmed on an LRFXS3106S by opening only that compartment's door. The other values in
+// the record (likely evaporator, ice makers, ambient) are unconfirmed and not decoded.
 
 // The LG app's F017 command: 118 bytes, all 0xFF ("leave unchanged") except these.
 const COMMAND_FIXED: Record<number, number> = {
@@ -51,6 +57,17 @@ const STATUS_LENGTHS = [68, 43]
 const FRESH_AIR_FILTER = 35
 const WATER_FILTER = 36
 const WATER_DISPENSED_RECORD = 0x21
+
+const ENVELOPE = 0x0a
+const ENVELOPE_RECORD_TYPE = 10
+const ENVELOPE_RECORD_LENGTH = 11
+const ENVELOPE_RECORD = 13
+// record type -> [record length, bytes before the temperature layout]
+const TEMPERATURE_RECORDS: Record<number, [number, number]> = { 0x02: [384, 0], 0x03: [385, 1] }
+const FREEZER_TEMPERATURE = 138
+const FRIDGE_TEMPERATURE = 140
+const EMPTY_SENSOR = 0xdead
+const EMPTY_SENSOR_SLOTS = [142, 148]
 
 export default class Device extends AABBDevice {
     readonly deviceConfig: DeviceDiscovery
@@ -160,6 +177,26 @@ export default class Device extends AABBDevice {
                         payload_press: '',
                         name: 'Reset water filter',
                     },
+                    fridge_temperature: {
+                        platform: 'sensor',
+                        device_class: 'temperature',
+                        unique_id: '$deviceid-fridge_temperature',
+                        state_topic: '$this/fridge_temperature',
+                        unit_of_measurement: '°C',
+                        state_class: 'measurement',
+                        suggested_display_precision: 1,
+                        name: 'Fridge measured temperature',
+                    },
+                    freezer_temperature: {
+                        platform: 'sensor',
+                        device_class: 'temperature',
+                        unique_id: '$deviceid-freezer_temperature',
+                        state_topic: '$this/freezer_temperature',
+                        unit_of_measurement: '°C',
+                        state_class: 'measurement',
+                        suggested_display_precision: 1,
+                        name: 'Freezer measured temperature',
+                    },
                     water_dispensed: {
                         platform: 'sensor',
                         device_class: 'water',
@@ -185,7 +222,24 @@ export default class Device extends AABBDevice {
 
         if (buf.length >= 4 && buf[0] == 0x10 && buf[1] == 0xc5) {
             this.processUsage(buf.subarray(2))
+        } else if (buf.length > ENVELOPE_RECORD && buf[0] == 0x10 && buf[1] == ENVELOPE) {
+            this.processTemperatures(buf)
         }
+    }
+
+    // 10 0a [len16] [seq16] .. .. .. [record type] [record len16] [record] ...
+    processTemperatures(envelope: Buffer) {
+        const layout = TEMPERATURE_RECORDS[envelope[ENVELOPE_RECORD_TYPE]]
+        if (!layout) return
+        const [length, skip] = layout
+        if (envelope.readUInt16BE(ENVELOPE_RECORD_LENGTH) !== length) return
+        const record = envelope.subarray(ENVELOPE_RECORD + skip, ENVELOPE_RECORD + length)
+        if (record.length !== length - skip) return
+        // the empty slots pin the layout down; a fridge that uses them is not one we have seen
+        if (EMPTY_SENSOR_SLOTS.some((slot) => record.readUInt16BE(slot) !== EMPTY_SENSOR)) return
+
+        this.publishProperty('freezer_temperature', record.readInt16BE(FREEZER_TEMPERATURE) / 10)
+        this.publishProperty('fridge_temperature', record.readInt16BE(FRIDGE_TEMPERATURE) / 10)
     }
 
     processStatus(curStatus: Buffer) {
